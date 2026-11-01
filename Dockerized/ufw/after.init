@@ -1,0 +1,66 @@
+#!/bin/bash
+# restricted_net isolation for docker containers
+# ==============================================
+# Installed as /etc/ufw/after.init (a symlink to this file), so ufw runs it with
+# "start" on every enable/reload and with "stop" on disable. Keeping it here
+# means the docker tooling owns its own firewall rules, and ufw applies them.
+#
+# Semantics: containers on the `restricted_net` docker network may reach the
+# docker host (172.17.0.1) and each other - and nothing else. The network
+# itself is created by ../rc.local.vim (docker state, not firewall state).
+#
+# This is the same rule set that used to sit at the end of ../rc.local.vim; it
+# moved here because rc.local.vim ran `iptables -F INPUT`, which wiped ufw's
+# jumps at boot (leaving INPUT at policy DROP with no accepts - even loopback).
+
+set -u
+
+case "${1:-}" in
+start)
+    # --- the airgap chain -------------------------------------------------
+    iptables -N RESTRICTED_NET 2>/dev/null || true
+    iptables -F RESTRICTED_NET
+    # Allow ONLY the host's docker IP as a target (e.g. a local nginx)
+    iptables -A RESTRICTED_NET -d 172.17.0.1 -j ACCEPT
+    # Allow established flows (responses from that nginx)
+    iptables -A RESTRICTED_NET -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    # Allow inter-container traffic on restricted_net
+    iptables -A RESTRICTED_NET -s 172.30.0.0/24 -d 172.30.0.0/24 -j ACCEPT
+    # Anything going anywhere else: drop
+    iptables -A RESTRICTED_NET -j DROP
+
+    # --- hook it into docker's pre-container chain ------------------------
+    # DOCKER-USER may not exist yet (ufw starts before docker), so create it;
+    # docker later finds it and keeps its contents.
+    iptables -N DOCKER-USER 2>/dev/null || true
+    iptables -C DOCKER-USER -s 172.30.0.0/24 -j RESTRICTED_NET 2>/dev/null || \
+        iptables -I DOCKER-USER 1 -s 172.30.0.0/24 -j RESTRICTED_NET
+    # Evaluate that hook before anything else in FORWARD
+    iptables -C FORWARD -j DOCKER-USER 2>/dev/null || \
+        iptables -I FORWARD 1 -j DOCKER-USER
+
+    # --- host side: only the docker host is reachable from restricted_net -
+    iptables -C INPUT -s 172.30.0.0/24 -d 172.17.0.1 -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT 1 -s 172.30.0.0/24 -d 172.17.0.1 -m conntrack --ctstate NEW -j ACCEPT
+    iptables -C INPUT -s 172.30.0.0/24 -m conntrack --ctstate NEW -j DROP 2>/dev/null || \
+        iptables -I INPUT 2 -s 172.30.0.0/24 -m conntrack --ctstate NEW -j DROP
+    ;;
+stop)
+    # Remove ONLY our own pieces. Never touch "-A FORWARD -j DOCKER-USER": that
+    # hook is docker's, and deleting it leaves containers without the
+    # DOCKER-USER path (FORWARD policy is DROP) until docker is restarted.
+    # (With MANAGE_BUILTINS=yes ufw's flush already removed all of this, so
+    # these are no-ops; they matter if ufw ever stops without flushing.)
+    iptables -D DOCKER-USER -s 172.30.0.0/24 -j RESTRICTED_NET 2>/dev/null || true
+    iptables -F RESTRICTED_NET 2>/dev/null || true
+    iptables -X RESTRICTED_NET 2>/dev/null || true
+    # host-side rules we inserted at the top of INPUT
+    iptables -D INPUT -s 172.30.0.0/24 -d 172.17.0.1 -m conntrack --ctstate NEW -j ACCEPT 2>/dev/null || true
+    iptables -D INPUT -s 172.30.0.0/24 -m conntrack --ctstate NEW -j DROP 2>/dev/null || true
+    ;;
+*)
+    echo "usage: $0 {start|stop}" >&2
+    exit 1
+    ;;
+esac
+exit 0
